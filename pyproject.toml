@@ -5,15 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "gyza"
 version = "0.1.4"
-description = "Cryptographic provenance and capability attenuation for AI agent execution"
+description = "Decidable interaction complexity for multi-agent systems: signed provenance, capability attenuation, and coordination that verifies offline"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
     { name = "Gyza contributors" },
 ]
 keywords = [
-    "p2p",
-    "compute",
+    "multi-agent",
+    "coordination",
+    "provenance",
+    "capability-attenuation",
+    "sandbox",
     "libp2p",
     "decentralized",
     "ai",
