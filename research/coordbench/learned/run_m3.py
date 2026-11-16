@@ -32,6 +32,14 @@ GRIDS = {
                 dict(method="es", d=2, K=1)],
     # channel capacity
     "noise": [dict(method="dial", d=2, K=1, noise=s) for s in (0.03, 0.3, 1.0, 3.0)],
+    # exactly the configurations of prereg/M3.md
+    "prereg": [dict(method="dial", d=1, K=0),
+               dict(method="dial", d=1, K=1), dict(method="dial", d=2, K=1),
+               dict(method="dial", d=4, K=1), dict(method="dial", d=2, K=2),
+               dict(method="discrete", d=2, K=1, levels=5, gate=True),
+               dict(method="es", d=2, K=1),
+               dict(method="dial", d=1, K=1, hetero=0.0),
+               dict(method="dial", d=2, K=1, hetero=0.0)],
     # slope heterogeneity off: the prediction is that d=1 then suffices
     "hetero": [dict(method="dial", d=d, K=1, hetero=0.0) for d in (1, 2)],
 }

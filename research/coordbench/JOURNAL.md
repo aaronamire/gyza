@@ -133,3 +133,101 @@ has been trained.
   approval to spend) are not started.
 * The guard configs (`board+view+guard*`) are in the registry but not in the
   sweep's name list.
+
+## 2026-11-14
+
+**Preregistered and launched.** Dev sweep finished (`runs/dev_n20`, 6,624
+rows). One configuration per family frozen on dev means; `prereg/M1_M2_M6.md`
+and `prereg/M3.md` committed as `6792672` at 14:59 local, before any held-out
+seed or confirmatory model. Both runs started at 15:00–15:02 with that hash:
+
+    python -m coordbench.run --names @names_m1.txt --n 50 --seeds 10000-10029 \
+        --prereg 6792672… --workers 3 --out research/coordbench/runs/m1_heldout
+    python run_m3.py ../runs/m3/confirm.jsonl 100-102 10000 3000 prereg 6792672… 1
+
+**Two things that differ from the committed preregistration, both found on
+re-reading and neither a change to what was run.**
+* `prereg/M1_M2_M6.md` says "Frozen list (27)". The list it then enumerates
+  has **25** names, and 25 is what was launched (the names file was built
+  from the enumeration). The count was wrong; the list is the list. The full
+  design is therefore 25 × 10 × 30 = 7,500 cells, not 8,100.
+* `learned/run_m3.py` was edited two minutes **after** the prereg commit: a
+  `"prereg"` grid was added that lists exactly the nine configurations of
+  `prereg/M3.md` (the committed grids could only produce them together with
+  others). No training or analysis code changed; the diff is eight lines of
+  configuration. It is committed with the results, not back-dated.
+
+**The machine went down mid-run.** Last write 16:46; boot record 19:30; no
+process survived. State found at 21:50:
+* M1: 3,676 of 7,500 rows, in run order (static and skew complete, churn/none
+  partial), followed by a torn final write of 3,909 NUL bytes. All 3,676 rows
+  parse, carry the prereg hash, have N = 50 and `aborted = null`; no
+  duplicates. Three zero-length episode logs. All 148 cached oracle files
+  parse.
+* M3: 18 of 27 models (the six differentiable/discrete configurations × 3
+  seeds). Missing: ES × 3 and the two heterogeneity-off configurations × 3.
+
+**Resumed, not restarted, after checking that a resumed run is the same
+run.** Episodes and training are deterministic functions of (config, seed),
+so the question was whether that is true in practice:
+* M1: 12 already-finished cells (4 contenders × skew/none, skew/split,
+  churn/none at seed 10007) re-run into a scratch directory. All 12 identical
+  to the stored rows in **every** field except wall time, including the
+  BLAKE3 of the signed log.
+* M3: `dial d=1 K=0`, seed 101 retrained from scratch. Weight hash
+  `7650760403bd4a4c…` and `gap_closed` identical to the stored record. The
+  resume script refuses to append if this check fails.
+The NUL tail was truncated (the torn file is kept in the session scratchpad,
+not in the tree), the empty logs deleted, and the original M1 command re-run
+unchanged; `run.py` skips finished cells. M3's runner has no skip, so the
+nine missing (config, seed) jobs were run in their original order through
+the unmodified `run_m3.one()`.
+
+**What I had seen of held-out data when the analysis code was fixed.** While
+reconstructing state I printed the first 1,500 bytes of `rows.jsonl`: the
+complete `idle` row and the start of the `reckless` row for static/none,
+seed 10000 (D = 1.0 and 0.374 — both controls). For M3 I printed
+configuration, seeds, step count, prereg hash and training time only. No
+other held-out value was read before the run completed.
+
+**Analysis code.** `analyze_m1.py` existed (written 15:00, after the prereg,
+before any held-out row). It now refuses to score a run that is incomplete
+or contains an aborted episode — it would previously have averaged whatever
+was in the file, and a partial file is exactly what the crash left.
+`analyze_m3.py` did not exist; it was written tonight from the thresholds in
+`prereg/M3.md`, while the last nine models were still training, and
+smoke-tested on throwaway 20-step models on dev seeds. It refuses a run that
+is not exactly the 27 preregistered models at one commit, and re-runs the
+planted control on the evaluation seed (the prereg voids the run if that
+fails).
+
+**Both runs complete; scored once.** M1: 7,500 rows, 0 aborted. M3: 27
+models, planted control reproduces. Reports: `milestones/M1_M2_M6_report.md`,
+`milestones/M3_report.md`. Verdicts by the rules as written:
+* H1.2a holds 6/6. H1.2b holds 6/6 (my prediction that it would fail in the
+  split cells was wrong). H1.3 holds 10/10. H2.1: 3 hold, churn unresolved,
+  dynamic fails. H6.1 fails in one cell by 0.0011 (inside noise); H6.2 holds.
+* H3.1a, H3.1b, NEG hold. H3.1c holds on a margin of 0.005. H3.2 fails
+  (predicted to hold). P-DIM fails, opposite in sign to the pre-analysis.
+  H3.3 fails on ES, which did not train.
+
+**Three things found by diagnosing rather than by the rules.**
+* The price-only contender never overspends in 300 episodes with unlimited
+  credit, because it never reaches the budget (59–93% of B spent). Its loss
+  is assignment rigidity, which has no dual in the oracle LP. H2.1 therefore
+  compares two contenders limited by something that is not the price, and
+  the M2 claim is narrower than the hypothesis that motivated it.
+* H3.2's checkpoint grid put 10 of 11 points after the probe saturates. A
+  rule-4 failure in the prereg: I checked the probe's ceiling and not
+  whether the sampling could see it rise.
+* Dispersion ratio is ~0 at initialisation: a model that ignores its inputs
+  passes the dispersion test. Found because the smoke test's untrained
+  models "passed" H3.3. H3.1a is protected by its R² clause; H3.3's wording
+  is not, though no verdict turns on it here.
+
+**Not done.** Nothing after the prereg commit is committed (`run_m3.py`
+grid, both analysis scripts, `runs/`, the two reports, this entry). The
+"delay versus non-convexity" diagnosis for H2.1's dynamic failure. The
+invalid actions from view-rebalancing contenders. M4 learned run, M5 learned
+test, M7, M8, `text_chat`. Standing suites were not re-run tonight; no file
+under `coordbench/`, `gyza/` or `tests/` changed.
