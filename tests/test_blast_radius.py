@@ -203,6 +203,12 @@ def _stage(tmp_path, monkeypatch, w: World):
         assert store.store(data) == h
 
 
+def _ns(**kw):
+    base = dict(envelope=None, agent=None, quarantine=False,
+                include_possible=False, by=None, reason=None)
+    return argparse.Namespace(**{**base, **kw})
+
+
 @pytest.mark.parametrize("reader_enf, rc", [(NO_NET, 0), (NET, 2)])
 def test_gyza_blast_end_to_end(tmp_path, monkeypatch, capsys, reader_enf, rc):
     from gyza.cli import cmd_blast
@@ -212,7 +218,7 @@ def test_gyza_blast_end_to_end(tmp_path, monkeypatch, capsys, reader_enf, rc):
     w.act(2, "reader", reads=[bad], enforcement=reader_enf)
     w.act(3, "unrelated", enforcement=NET)
     _stage(tmp_path, monkeypatch, w)
-    got = cmd_blast(argparse.Namespace(
+    got = cmd_blast(_ns(
         envelope=[compute_envelope_hash(bad)[:10]], agent=None))
     out = capsys.readouterr().out
     assert got == rc, out
@@ -229,10 +235,10 @@ def test_gyza_blast_refuses_an_ambiguous_or_missing_seed(
     w.act(2, "y")
     _stage(tmp_path, monkeypatch, w)
     # "" is a prefix of both envelopes: ambiguous, so refused, never guessed
-    assert cmd_blast(argparse.Namespace(envelope=[""], agent=None)) == 1
-    assert cmd_blast(argparse.Namespace(envelope=["zz"], agent=None)) == 1
-    assert cmd_blast(argparse.Namespace(envelope=None, agent="ff" * 4)) == 1
-    assert cmd_blast(argparse.Namespace(envelope=None, agent=None)) == 1
+    assert cmd_blast(_ns(envelope=[""], agent=None)) == 1
+    assert cmd_blast(_ns(envelope=["zz"], agent=None)) == 1
+    assert cmd_blast(_ns(envelope=None, agent="ff" * 4)) == 1
+    assert cmd_blast(_ns(envelope=None, agent=None)) == 1
 
 
 def test_a_REAL_decomposition_gives_the_combiner_a_definite_edge(tmp_path):
@@ -277,3 +283,95 @@ def test_a_REAL_decomposition_gives_the_combiner_a_definite_edge(tmp_path):
     assert comb.id in _names(br.definite)
     assert root.id not in _names(br.affected)
     assert leaves[1].id not in _names(br.definite)
+
+
+# --------------------------------------------------------------------------- #
+#  QUARANTINE -- the undo                                                      #
+# --------------------------------------------------------------------------- #
+
+def test_quarantine_is_a_fold_and_a_release_is_appended_not_deleted(tmp_path):
+    from gyza.blackboard import Blackboard
+    bb = Blackboard(str(tmp_path / "b.db"))
+    a, b = "aa" * 32, "bb" * 32
+    assert bb.quarantine_artifacts([a, b], "ops", "bad leaf") == 2
+    assert bb.quarantined_artifacts() == {a, b}
+    bb.release_artifacts([a], "ops", "false alarm")
+    assert bb.quarantined_artifacts() == {b}
+    bb.quarantine_artifacts([a], "ops", "it was bad after all")
+    assert bb.quarantined_artifacts() == {a, b}
+    n = bb._conn().execute("SELECT COUNT(*) FROM quarantine_log").fetchone()[0]
+    assert n == 4, "every decision stays in the log"
+    with pytest.raises(ValueError, match="named actor"):
+        bb.quarantine_artifacts([a], "", "no one")
+    with pytest.raises(ValueError, match="stated reason"):
+        bb.release_artifacts([a], "ops", "  ")
+
+
+def _decomposed_until_combine(tmp_path):
+    """A real decomposition with every leaf done and the combiner not yet run."""
+    from gyza.blackboard import Blackboard
+    from gyza.schema import HLC
+    from tests.test_task_decomposition import _agent, _item, _plan, _runner
+
+    bb = Blackboard(str(tmp_path / "b.db"))
+    planner = _agent(tmp_path, max_children=4, name="p")
+    rp = _runner(tmp_path, planner, bb, _plan(2), name="p")
+    root = _item(bb, claim_for=planner.agent_id)
+    rp._complete(root, rp._execute(root), success=True)
+    kids = bb.children_of(root.id)
+    comb = [k for k in kids
+            if k.output_spec.get("kind") == Blackboard.COMBINE_KIND][0]
+    w = _agent(tmp_path, name="w")
+    rw = _runner(tmp_path, w, bb,
+                 lambda p, c: {"text": "leaf " + c["item"].id}, name="w")
+    for k in kids:
+        if k.id != comb.id:
+            bb.try_claim(k.id, w.agent_id, HLC(node_id="w"), claimant_tier=0)
+            rw._complete(k, rw._execute(k), success=True)
+    ran = []
+    rc = _runner(tmp_path, w, bb,
+                 lambda p, c: (ran.append(1), {"text": "combined"})[1], name="w")
+    bb.try_claim(comb.id, w.agent_id, HLC(node_id="w"), claimant_tier=0)
+    return bb, rc, bb.get_work_item(comb.id), ran
+
+
+def test_a_quarantined_input_is_refused_BEFORE_the_executor_runs(tmp_path):
+    bb, rc, comb, ran = _decomposed_until_combine(tmp_path)
+    leaf_out = [e.output_hash for e in bb.envelopes_since(0)][-1]
+    bb.quarantine_artifacts([leaf_out], "ops", "bad leaf")
+    n_before = len(bb.envelopes_since(0))
+    with pytest.raises(RuntimeError, match="quarantined"):
+        rc._execute(comb)
+    assert ran == [], "the executor ran on a withdrawn input"
+    assert len(bb.envelopes_since(0)) == n_before, "an envelope was produced"
+
+    bb.release_artifacts([leaf_out], "ops", "false alarm")   # positive control
+    rc._complete(comb, rc._execute(comb), success=True)
+    assert ran == [1]
+
+
+def test_gyza_blast_quarantine_withdraws_seed_and_definite_only(
+        tmp_path, monkeypatch, capsys):
+    from gyza.blackboard import Blackboard
+    from gyza.cli import cmd_blast
+
+    w = World()
+    bad = w.act(1, "bad")
+    reader = w.act(2, "reader", reads=[bad], enforcement=NET)
+    later = w.act(1, "later", after=bad)
+    _stage(tmp_path, monkeypatch, w)
+    seed = [compute_envelope_hash(bad)[:12]]
+
+    assert cmd_blast(_ns(envelope=seed, quarantine=True)) == 1, \
+        "quarantine without --by/--reason must be refused"
+    rc = cmd_blast(_ns(envelope=seed, quarantine=True, by="ops", reason="r"))
+    out = capsys.readouterr().out
+    assert rc == 2                                 # the reader sent it out
+    bb = Blackboard(str(tmp_path / "home" / ".gyza" / "blackboard.db"))
+    assert bb.quarantined_artifacts() == {bad.output_hash, reader.output_hash}
+    assert "undone within the system: 1" in out
+    assert "withdrawn but NOT undone: 1" in out
+
+    cmd_blast(_ns(envelope=seed, quarantine=True, include_possible=True,
+                  by="ops", reason="r"))
+    assert later.output_hash in bb.quarantined_artifacts()

@@ -1070,6 +1070,22 @@ def cmd_blast(args: argparse.Namespace) -> int:
                           max_bytes=_declared_storage_cap())
     br = blast_radius(envs, seeds, store.get)
     print(render_blast_radius(br, n_logged=len(envs)))
+    if args.quarantine:
+        if not (args.by and args.reason):
+            print("--quarantine needs --by and --reason", file=sys.stderr)
+            return 1
+        rows = br.seeds + br.definite + (br.possible if args.include_possible
+                                         else [])
+        outs = [hashes[a.envelope_hash].output_hash for a in rows]
+        n = Blackboard(str(bb_path)).quarantine_artifacts(
+            outs, args.by, args.reason)
+        undone = sum(1 for a in rows if a not in br.not_undoable)
+        print(f"\nquarantined {n} output(s) on this node: nothing here will "
+              f"consume them.")
+        print(f"  undone within the system: {undone} (their effects never "
+              f"left modelled state)")
+        print(f"  withdrawn but NOT undone: {len(rows) - undone} (their "
+              f"effects may already be outside; remediate out of band)")
     return 2 if br.not_undoable else 0
 
 
@@ -3266,6 +3282,13 @@ def build_parser() -> argparse.ArgumentParser:
                          help="a bad action's envelope hash (repeatable)")
     p_blast.add_argument("--agent", metavar="PUBKEY_PREFIX",
                          help="every action signed by this key is a seed")
+    p_blast.add_argument("--quarantine", action="store_true",
+                         help="withdraw the outputs of the seeds and DEFINITE "
+                              "actions so no runner on this node consumes them")
+    p_blast.add_argument("--include-possible", action="store_true",
+                         help="with --quarantine, also withdraw POSSIBLE ones")
+    p_blast.add_argument("--by", help="who is quarantining (required)")
+    p_blast.add_argument("--reason", help="why (required)")
 
     p_review = sub.add_parser(
         "review",

@@ -129,6 +129,19 @@ CREATE TABLE IF NOT EXISTS egress_log (
 );
 CREATE INDEX IF NOT EXISTS idx_egress_ts ON egress_log(timestamp_ns);
 CREATE INDEX IF NOT EXISTS idx_egress_class ON egress_log(egress_class);
+
+-- QUARANTINE: append-only. An artifact is quarantined iff its LATEST record
+-- says so -- a mistaken quarantine is corrected by appending a RELEASE, never
+-- by deleting the first, so the history of what was withdrawn survives.
+CREATE TABLE IF NOT EXISTS quarantine_log (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    artifact_hash  TEXT NOT NULL,
+    action         TEXT NOT NULL,      -- QUARANTINE | RELEASE
+    actor          TEXT NOT NULL,
+    reason         TEXT NOT NULL,
+    timestamp_ns   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_hash ON quarantine_log(artifact_hash);
 """
 
 
@@ -990,6 +1003,51 @@ class Blackboard:
                 f"{row['b']}. Reading a NULL as zero would understate "
                 f"disclosure.")
         return int(row["b"])
+
+    # -- quarantine ------------------------------------------------------
+    def _quarantine_append(self, hashes, action: str, actor: str,
+                           reason: str) -> int:
+        if not actor.strip() or not reason.strip():
+            raise ValueError(
+                f"a {action} needs a named actor and a stated reason: an "
+                f"unattributed withdrawal is the record this exists to prevent")
+        hs = sorted({h for h in hashes if h})
+        ts = time.time_ns()
+        # One transaction: a crash must not leave half a blast radius
+        # withdrawn while the operator believes all of it is.
+        c = self._conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            c.executemany(
+                "INSERT INTO quarantine_log (artifact_hash, action, actor, "
+                "reason, timestamp_ns) VALUES (?, ?, ?, ?, ?)",
+                [(h, action, actor, reason, ts) for h in hs])
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+        return len(hs)
+
+    def quarantine_artifacts(self, hashes, actor: str, reason: str) -> int:
+        """Withdraw artifacts: no runner on this node will consume them.
+
+        SCOPE: this node's blackboard. The log is not gossiped, so a peer
+        holding the same artifact is not told. Retrieved episodes are not
+        filtered either -- memory reads text, not hashes.
+        """
+        return self._quarantine_append(hashes, "QUARANTINE", actor, reason)
+
+    def release_artifacts(self, hashes, actor: str, reason: str) -> int:
+        return self._quarantine_append(hashes, "RELEASE", actor, reason)
+
+    def quarantined_artifacts(self) -> "set[str]":
+        """Derived by folding the log; the latest record per hash wins."""
+        state: dict[str, str] = {}
+        for r in self._conn().execute(
+                "SELECT artifact_hash, action FROM quarantine_log "
+                "ORDER BY id ASC").fetchall():
+            state[r["artifact_hash"]] = r["action"]
+        return {h for h, a in state.items() if a == "QUARANTINE"}
 
     def record_egress(self, egress_class: str, channel: str, destination: str,
                       byte_count: int | None,

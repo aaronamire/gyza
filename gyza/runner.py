@@ -643,6 +643,19 @@ class AgentRunner:
             merged += [h for h in resolved if h not in merged]
             item.input_hashes = merged
 
+        # A QUARANTINED INPUT IS REFUSED BEFORE ANYTHING RUNS. Raising here
+        # releases the claim and produces no envelope, so a withdrawn output
+        # stops propagating at the first consumer that would have read it --
+        # which is what makes `gyza blast --quarantine` an undo for actions
+        # whose effects never left modelled state. Called on every Blackboard
+        # directly: a stand-in without the method fails closed.
+        withdrawn = self._bb.quarantined_artifacts()
+        bad = [h for h in item.input_hashes if h in withdrawn]
+        if bad:
+            raise RuntimeError(
+                f"refusing to execute {item.id}: {len(bad)} input(s) are "
+                f"quarantined (first {bad[0][:12]})")
+
         out: list[Artifact] = []
         for h in item.input_hashes:
             a = self._bb.get_artifact(h)
