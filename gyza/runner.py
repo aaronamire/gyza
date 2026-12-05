@@ -737,9 +737,7 @@ class AgentRunner:
         # SCOPE, stated rather than implied: this attests what the RUNNER
         # assembled and handed to the executor. An executor that further
         # transforms the prompt -- `make_anthropic_executor` inlines artifact
-        # contents -- is not covered by this hash. Closing that requires the
-        # executor to report its final payload and is the next step, not this
-        # one.
+        # contents -- is covered separately, by `__sent_payload__` below.
         context_hash = self._attest_context(prompt)
         context = {"item": item, "inputs": inputs}
         raw = self._executor(prompt, context)
@@ -748,6 +746,16 @@ class AgentRunner:
             raise RuntimeError(
                 f"executor must return dict with 'text' key; got {type(raw).__name__}"
             )
+
+        # WHAT ACTUALLY LEFT. `context_hash` covers the prompt the RUNNER
+        # assembled; an executor may transform it before sending
+        # (make_anthropic_executor inlines up to 4000 bytes of every input
+        # artifact). An executor that reports `__sent_payload__` gets those
+        # exact bytes stored content-addressed and their hash appended to
+        # `input_hashes`, the same additive way as the context. Not folded into
+        # the artifact: the output must not carry a copy of every input.
+        sent = raw.get("__sent_payload__")
+        sent_hash = self._attest_context(sent) if isinstance(sent, str) else None
 
         # Bounds-proof soundness gate. A sandboxed executor's host-side
         # wrapper stamps a trustworthy ``__enforcement__`` record. If
@@ -935,6 +943,7 @@ class AgentRunner:
         duration_ms = max(1, (time.monotonic_ns() - t0) // 1_000_000)
         return {
             "context_hash": context_hash,
+            "sent_hash": sent_hash,
             "output": raw.get("text", ""),
             "output_hash": output_hash,
             "duration_ms": int(duration_ms),
@@ -1041,6 +1050,9 @@ class AgentRunner:
         _ctx = result.get("context_hash")
         if _ctx and _ctx not in input_hashes:
             input_hashes.append(_ctx)
+        _sent = result.get("sent_hash")
+        if _sent and _sent not in input_hashes:
+            input_hashes.append(_sent)
         envelope = self._signer.sign_action(
             intent_id=item.lineage_root,
             action_id=item.id,
@@ -1275,12 +1287,17 @@ def make_anthropic_executor(
         # peer-send paths record only on success because a refused RPC never
         # left the host; an HTTPS request that errors mid-flight did.
         _n_bytes = len(full_prompt.encode("utf-8"))
+        # THE REQUEST IS BUILT ONCE AND SENT AS BUILT, so the bytes reported
+        # below are the arguments the SDK received, not a reconstruction.
+        request = {
+            "model": model,
+            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": full_prompt}],
+        }
+        sent_payload = json.dumps(request, sort_keys=True,
+                                  separators=(",", ":"), allow_nan=False)
         try:
-            msg = client.messages.create(
-                model=model,
-                max_tokens=2048,
-                messages=[{"role": "user", "content": full_prompt}],
-            )
+            msg = client.messages.create(**request)
         finally:
             if egress_recorder is not None:
                 try:
@@ -1299,6 +1316,11 @@ def make_anthropic_executor(
             "tokens_out": int(getattr(usage, "output_tokens", 0)) if usage else 0,
             "model_identifier": model,
             "inference_backend": "anthropic",
+            # What left for the provider -- the runner attests it. SCOPE: the
+            # SDK's call arguments, not its HTTP framing or headers; and inside
+            # a sandbox this is the executor's own report, which only an
+            # egress proxy outside the sandbox could make independent.
+            "__sent_payload__": sent_payload,
         }
 
     return _executor
