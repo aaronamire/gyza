@@ -1005,6 +1005,57 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_blast(args: argparse.Namespace) -> int:
+    """Name everything a bad action -- or a compromised key -- reached, and
+    split it into what the system can still take back and what it cannot.
+
+    Exit 0: everything affected is quarantinable. Exit 2: something affected
+    is not undoable by the system. Exit 1: nothing to analyse.
+    """
+    from gyza.audit import blast_radius, render_blast_radius
+    from gyza.blackboard import Blackboard
+    from gyza.icp import compute_envelope_hash
+    from gyza.network.artifact_store import ArtifactStore
+
+    if not args.envelope and not args.agent:
+        print("name at least one --envelope HASH_PREFIX or an --agent "
+              "PUBKEY_PREFIX", file=sys.stderr)
+        return 1
+    rp = load_config().resolved_paths()
+    bb_path = Path(rp["blackboard_db_path"])
+    if not bb_path.exists():
+        print(f"no blackboard at {bb_path} -- nothing to analyse",
+              file=sys.stderr)
+        return 1
+    # THE WHOLE LOG, not one intent: an output consumed by another workflow is
+    # reached all the same, and a per-intent view would report it clean.
+    envs = Blackboard(str(bb_path)).envelopes_since(0)
+    hashes = {compute_envelope_hash(e): e for e in envs}
+
+    seeds: list[str] = []
+    for pre in args.envelope or []:
+        hits = [h for h in hashes if h.startswith(pre.lower())]
+        if len(hits) != 1:
+            print(f"--envelope {pre}: {len(hits)} matches; need exactly one",
+                  file=sys.stderr)
+            return 1
+        seeds.append(hits[0])
+    if args.agent:
+        mine = [h for h, e in hashes.items()
+                if e.agent_pubkey.startswith(args.agent.lower())]
+        if not mine:
+            print(f"--agent {args.agent}: no logged envelope is signed by it",
+                  file=sys.stderr)
+            return 1
+        seeds.extend(mine)
+
+    store = ArtifactStore(base_path="~/.gyza/artifacts",
+                          max_bytes=_declared_storage_cap())
+    br = blast_radius(envs, seeds, store.get)
+    print(render_blast_radius(br, n_logged=len(envs)))
+    return 2 if br.not_undoable else 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """Forensically audit a stored workflow: reconstruct its provenance
     DAG from the envelope log and run the unified bounds + integrity
@@ -3189,6 +3240,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="intent to audit; omit to list intents with logged envelopes",
     )
 
+    p_blast = sub.add_parser(
+        "blast",
+        help="what a bad action or compromised key reached, and what of it "
+             "can still be undone",
+    )
+    p_blast.add_argument("--envelope", action="append", metavar="HASH_PREFIX",
+                         help="a bad action's envelope hash (repeatable)")
+    p_blast.add_argument("--agent", metavar="PUBKEY_PREFIX",
+                         help="every action signed by this key is a seed")
+
     p_review = sub.add_parser(
         "review",
         help="see escalations waiting for a human, and resolve them",
@@ -3497,6 +3558,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_review(args)
     if args.command == "audit":
         return cmd_audit(args)
+    if args.command == "blast":
+        return cmd_blast(args)
     if args.command == "run":
         return cmd_run(args)
     if args.command == "exec":
