@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -541,6 +542,13 @@ class GuardConfigStore:
             self._history_path.parent.mkdir(parents=True, exist_ok=True)
             with self._history_path.open("a") as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                # Durable, because this file IS the rollback floor. A torn
+                # append is caught (the loader fails closed on an unreadable
+                # line) but it then refuses EVERY guard config until a human
+                # repairs the file; an un-synced append that vanishes on a
+                # crash silently lowers the floor. fsync closes both.
+                fh.flush()
+                os.fsync(fh.fileno())
         except OSError:
             logging.getLogger(__name__).warning(
                 "[guardconfig] install of v%s was not recorded; the version "
