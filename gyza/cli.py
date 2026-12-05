@@ -987,6 +987,23 @@ def cmd_review(args: argparse.Namespace) -> int:
     print(f"  escalations: {s['escalations']}   pending: {s['pending']}   "
           f"resumes: {s['resumes']}")
     print(f"  chain: {s['chain']}")
+    # A, the binding term of the scaling equation, from the same two logs.
+    try:
+        from gyza.blackboard import Blackboard
+        from gyza.containment.review import amortization
+        bb_path = Path(_resolve(cfg.blackboard_db_path))
+        if bb_path.exists():
+            times = [e.timestamp_ns for e in
+                     Blackboard(str(bb_path)).envelopes_since(0)]
+            a = amortization(q, times)
+            per = ("undefined -- no human decision recorded"
+                   if a.actions_per_decision is None
+                   else f"{a.actions_per_decision:,.1f} actions per decision")
+            print(f"  amortization: {per}")
+            print(f"    {a.actions} actions, {a.decisions} decisions; "
+                  f"{a.uncovered} ran after the latest decision")
+    except Exception:  # noqa: BLE001 - reporting must survive a broken store
+        pass
     pend = q.pending()
     if not pend:
         print("  nothing waiting")
