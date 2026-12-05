@@ -286,9 +286,16 @@ func TestSenderSeqDedupRejects(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected 2 deltas, got %d (%v)", len(got), got)
 	}
-	// Consecutive and increasing, not literally [1,2]: sender_seq is seeded
-	// from the wall clock so it stays monotonic across restarts.
-	if got[1] != got[0]+1 {
+	// Consecutive, not literally [1,2]: sender_seq is seeded from the wall
+	// clock so it stays monotonic across restarts. ARRIVAL ORDER IS NOT
+	// GUARANTEED -- pubsub validates concurrently -- so compare as a set.
+	// This test failed 18 of 25 runs under load for months as "got 1 of 2":
+	// the receiver was discarding the earlier delta of a swapped pair.
+	lo, hi := got[0], got[1]
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if hi != lo+1 {
 		t.Errorf("expected consecutive seqs, got %v", got)
 	}
 

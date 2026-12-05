@@ -29,11 +29,21 @@
 //
 // # Dedup
 //
-// Each delta carries a per-(sender, project) monotonically increasing
-// sender_seq. Receivers drop any delta whose seq is ≤ the highest seq
-// previously seen from that sender for that project. This eliminates
-// duplicates from gossipsub mesh redelivery and from naive replays of
-// old messages.
+// Each delta carries a monotonically increasing sender_seq. Receivers keep,
+// per (sender, project), the highest seq seen plus a bitmap of the
+// seqWindowBits seqs below it (the IPsec anti-replay window, RFC 4303 §3.4.3).
+// A delta is dropped iff its seq is already marked or lies below the window.
+// This eliminates duplicates from gossipsub mesh redelivery and replays of old
+// messages WITHOUT requiring in-order delivery.
+//
+// In-order delivery is NOT guaranteed: go-libp2p-pubsub validates on
+// concurrent workers, so two deltas published back to back can arrive
+// swapped. Until 2026-12-05 this used a bare high-water mark (`seq <= last`
+// drops), which silently discarded the EARLIER of any reordered pair -- a
+// legitimate delta lost, measured at 18 of 25 runs of
+// TestSenderSeqDedupRejects under CPU load and long dismissed as a timing
+// flake. A never-seen seq is not a replay: the seq is inside the app
+// signature, so only the sender can mint one.
 //
 // Self-loop suppression: pubsub delivers our own published messages
 // back to us. The receive loop drops messages where msg.GetFrom() ==
@@ -180,8 +190,70 @@ type topicState struct {
 // seqEntry is a sender's dedup high-water mark plus when it was last
 // touched, so idle senders can be evicted and the map stays bounded.
 type seqEntry struct {
-	seq int64
-	at  time.Time
+	seq  int64 // highest seq accepted
+	seen seqWindow
+	at   time.Time
+}
+
+// seqWindowBits is how far below the highest accepted seq a reordered delta
+// may still arrive and be accepted. Reordering in practice spans a handful of
+// in-flight validations; 1024 is generous and costs 128 bytes per sender.
+const seqWindowBits = 1024
+
+// seqWindow marks which seqs at offsets 1..seqWindowBits-1 below the high-water
+// mark have been accepted. Bit i of the array (word i/64, bit i%64) is offset
+// i; offset 0 is the high-water mark itself and is implicitly seen.
+type seqWindow [seqWindowBits / 64]uint64
+
+func (w *seqWindow) get(off uint64) bool { return w[off/64]&(1<<(off%64)) != 0 }
+func (w *seqWindow) set(off uint64)      { w[off/64] |= 1 << (off % 64) }
+
+// shift moves every mark n offsets further from the high-water mark (the mark
+// advanced by n), discarding marks that fall off the end.
+func (w *seqWindow) shift(n uint64) {
+	if n >= seqWindowBits {
+		*w = seqWindow{}
+		return
+	}
+	words, bits := int(n/64), n%64
+	for i := len(w) - 1; i >= 0; i-- {
+		var v uint64
+		if j := i - words; j >= 0 {
+			v = w[j] << bits
+			if bits != 0 && j-1 >= 0 {
+				v |= w[j-1] >> (64 - bits)
+			}
+		}
+		w[i] = v
+	}
+}
+
+// accept reports whether seq is new for this entry and, if so, records it.
+// The zero entry accepts any positive seq.
+func (e *seqEntry) accept(seq int64) bool {
+	if seq <= 0 {
+		return false // never issued: nextSeq starts above a wall-clock base
+	}
+	switch {
+	case seq > e.seq:
+		// The old high-water mark becomes offset (seq - e.seq), and it was seen.
+		n := uint64(seq - e.seq)
+		e.seen.shift(n)
+		if n < seqWindowBits && e.seq != 0 {
+			e.seen.set(n)
+		}
+		e.seq = seq
+		return true
+	case seq == e.seq:
+		return false
+	default:
+		off := uint64(e.seq - seq)
+		if off >= seqWindowBits || e.seen.get(off) {
+			return false // below the window, or a true duplicate
+		}
+		e.seen.set(off)
+		return true
+	}
 }
 
 // How long a sender's dedup state is retained after its last delta, and how
@@ -512,9 +584,9 @@ func (m *Manager) verifyAppSignature(d *pb.BlackboardDelta) bool {
 	return ed25519.Verify(ed25519.PublicKey(pubBytes), digest[:], sig)
 }
 
-// checkAndUpdateSeq dedupes by (sender, seq). Returns true iff this
-// delta is newer than anything previously seen from the same sender
-// on this topic.
+// checkAndUpdateSeq dedupes by (sender, seq). Returns true iff this delta's
+// seq has not been accepted before from the same sender on this topic and is
+// not older than the anti-replay window.
 func (m *Manager) checkAndUpdateSeq(st *topicState, d *pb.BlackboardDelta) bool {
 	st.dedupMu.Lock()
 	defer st.dedupMu.Unlock()
@@ -528,10 +600,11 @@ func (m *Manager) checkAndUpdateSeq(st *topicState, d *pb.BlackboardDelta) bool 
 		st.lastPrune = now
 	}
 	e := st.lastSeen[d.SenderCompositorPubkey]
-	if d.SenderSeq <= e.seq {
+	if !e.accept(d.SenderSeq) {
 		return false
 	}
-	st.lastSeen[d.SenderCompositorPubkey] = seqEntry{seq: d.SenderSeq, at: now}
+	e.at = now
+	st.lastSeen[d.SenderCompositorPubkey] = e
 	return true
 }
 
