@@ -452,13 +452,17 @@ def test_gossip_publish_subscribe_two_daemons(netd_binary, tmp_path):
                     created_at_ns=time.time_ns(),
                 )],
             ))
-            assert seq == 1
+            # NOT 1. Since 3f92a6a sender_seq starts above a wall-clock base so
+            # a restarted node is not muted by peers that remember its old
+            # high-water mark (gossip.go, seqBase). This test kept asserting 1
+            # and went red with it, unseen, because CI never ran it.
+            assert seq > 0
 
             t.join(timeout=5.0)
             assert len(received) >= 1, "B never received the delta"
             d = received[0]
             assert d.project_id == project
-            assert d.sender_seq == 1
+            assert d.sender_seq == seq, "B must receive the seq A was issued"
             assert len(d.new_intents) == 1
             assert d.new_intents[0].intent_id == "00000000-0000-4000-8000-000000000abc"
             assert d.app_signature, "app_signature should be populated by daemon"
