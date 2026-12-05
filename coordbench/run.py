@@ -36,8 +36,15 @@ def oracle_for(cfg, seed, cache: Path, ilp: bool = False) -> dict:
     key = digest({"config": cfg.to_dict(), "seed": seed})[:20]
     f = cache / f"{key}.json"
     if f.exists():
-        d = json.loads(f.read_text())
-        if d.get("ilp_value") is not None or not ilp:
+        try:
+            d = json.loads(f.read_text())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A torn cache file (crash mid-write; seen 2026-11-16). The oracle
+            # is a pure function of (config, seed), so recomputing is exact.
+            print(f"[run] oracle cache {f.name} unreadable; recomputing",
+                  flush=True)
+            d = None
+        if d is not None and (d.get("ilp_value") is not None or not ilp):
             return d
     g = genesis(cfg, seed)
     r = oracle.solve(g, ilp=ilp, ilp_time_limit=120.0)
@@ -46,10 +53,64 @@ def oracle_for(cfg, seed, cache: Path, ilp: bool = False) -> dict:
     d = {"lp_value": r.lp_value, "lam": r.lam, "mu_max": float(r.mu.max()),
          "ilp_value": r.ilp_value, "ilp_plan": r.ilp_plan, "ilp_gap": r.ilp_gap}
     cache.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(d))
-    tmp.replace(f)
+    _durable_write(f, json.dumps(d).encode("utf-8"))
     return d
+
+
+def _durable_write(path: Path, data: bytes) -> None:
+    """tmp + fsync + rename + fsync(dir). Rename alone is atomic between
+    processes, not across a power loss: the name can land before the data and
+    leave a zero-filled file, which is what the 2026-11-16 crash produced."""
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def load_done_rows(rows_f: Path) -> list[dict]:
+    """Read a rows file, repairing ONLY a torn tail.
+
+    Both crashes (2026-11-14, 11-16) left the same shape: every complete line
+    intact, then NUL bytes and/or a partial line after the last newline. That
+    tail is truncated, with a message, so a resume can proceed. Anything
+    unreadable BEFORE the last complete line is not a crash artifact and
+    raises -- silently dropping a confirmatory row is the failure the
+    preregistration discipline exists to prevent.
+    """
+    if not rows_f.exists():
+        return []
+    raw = rows_f.read_bytes()
+    # The torn region starts at the first NUL, or after the last newline,
+    # whichever is earlier; the cut is the line boundary before it.
+    nul = raw.find(b"\0")
+    end = raw.rfind(b"\n") + 1 if nul == -1 else raw.rfind(b"\n", 0, nul) + 1
+    body, tail = raw[:end], raw[end:]
+    if b"\n" in tail.replace(b"\0", b"").rstrip(b"\n"):
+        raise ValueError(
+            f"{rows_f}: damage is followed by further complete lines, so it is "
+            f"not a torn tail. Refusing to guess which rows are real.")
+    try:
+        rows = [json.loads(line) for line in body.decode("utf-8").splitlines()
+                if line.strip()]
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{rows_f}: an unreadable row before the last complete "
+                         f"line ({exc}) is not a crash tail") from exc
+    cut = end
+    if tail:
+        print(f"[run] {rows_f}: truncating a torn tail of {len(tail)} bytes "
+              f"after {len(rows)} complete rows", flush=True)
+        with open(rows_f, "r+b") as fh:
+            fh.truncate(cut)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return rows
 
 
 def run_cell(job: dict) -> dict:
@@ -109,11 +170,9 @@ def main(argv=None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     rows_f = out / "rows.jsonl"
     done = set()
-    if rows_f.exists():
-        for line in rows_f.read_text().splitlines():
-            r = json.loads(line)
-            done.add((r["name"], r["setting"], r["partition"], r["n_agents"],
-                      r["seed"], json.dumps(r["overrides"], sort_keys=True)))
+    for r in load_done_rows(rows_f):
+        done.add((r["name"], r["setting"], r["partition"], r["n_agents"],
+                  r["seed"], json.dumps(r["overrides"], sort_keys=True)))
     ov = json.loads(a.overrides)
     jobs = []
     for n in a.n.split(","):
@@ -135,6 +194,7 @@ def main(argv=None) -> None:
         for i, row in enumerate(pool.imap_unordered(run_cell, jobs, chunksize=1)):
             f.write(json.dumps(row, sort_keys=True) + "\n")
             f.flush()
+            os.fsync(f.fileno())  # ~ms against ~1-5 s per episode
             if (i + 1) % 50 == 0:
                 print(f"  {i + 1}/{len(jobs)}  {time.time() - t0:.0f}s", flush=True)
     print(f"done in {time.time() - t0:.0f}s", flush=True)

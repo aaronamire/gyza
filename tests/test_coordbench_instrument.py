@@ -225,3 +225,34 @@ def test_winner_divergence_detects_a_missing_receipt():
     assert winner_divergence(a, b) == 1
     b.merge(a)
     assert winner_divergence(a, b) == 0
+
+
+# --- resume after a crash (two torn writes in three weeks, 2026-11) --------
+
+def _rows_file(tmp_path, data: bytes):
+    f = tmp_path / "rows.jsonl"
+    f.write_bytes(data)
+    return f
+
+
+def test_resume_truncates_only_a_torn_tail(tmp_path):
+    import json as _json
+    from coordbench.run import load_done_rows
+    good = b"".join(_json.dumps({"i": i}).encode() + b"\n" for i in range(3))
+    for tail in (b"\0" * 500, b'{"i": 3, "x', b"\0" * 7 + b'{"i'):
+        f = _rows_file(tmp_path, good + tail)
+        assert [r["i"] for r in load_done_rows(f)] == [0, 1, 2]
+        assert f.read_bytes() == good          # tail gone, rows untouched
+
+
+def test_resume_refuses_damage_that_is_not_a_tail(tmp_path):
+    import json as _json
+    import pytest as _pytest
+    from coordbench.run import load_done_rows
+    row = lambda i: _json.dumps({"i": i}).encode() + b"\n"    # noqa: E731
+    f = _rows_file(tmp_path, row(0) + b"\0" * 20 + b"\n" + row(1) + row(2))
+    with _pytest.raises(ValueError, match="not a torn tail"):
+        load_done_rows(f)
+    f = _rows_file(tmp_path, row(0) + b"{broken\n" + row(2))
+    with _pytest.raises(ValueError, match="not a crash tail"):
+        load_done_rows(f)
