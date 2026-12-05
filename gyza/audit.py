@@ -414,6 +414,187 @@ def render_audit_report(
     return "\n".join(lines)
 
 
+
+# --------------------------------------------------------------------------- #
+#  BLAST RADIUS -- what a bad action reached, and how much of it can be undone #
+# --------------------------------------------------------------------------- #
+# Verification does not scale (COMPETENCE_BOUND.md); attribution plus
+# reversibility might. Attribution is the signed DAG. This is the reversibility
+# half made operational: given actions found to be bad -- or every action of a
+# compromised key -- name everything they reached and split it into what the
+# system can still take back and what it cannot.
+
+@dataclass(frozen=True)
+class AffectedAction:
+    envelope_hash: str
+    action_id: str
+    agent_pubkey: str
+    relation: str               # "seed" | "definite" | "possible"
+    verdict: str                # an irreversibility class
+    reason: str
+
+
+@dataclass(frozen=True)
+class BlastRadius:
+    affected: "tuple[AffectedAction, ...]"
+    unknown_seeds: "tuple[str, ...]"
+
+    def _of(self, relation: str) -> "list[AffectedAction]":
+        return [a for a in self.affected if a.relation == relation]
+
+    @property
+    def seeds(self) -> "list[AffectedAction]":
+        return self._of("seed")
+
+    @property
+    def definite(self) -> "list[AffectedAction]":
+        return self._of("definite")
+
+    @property
+    def possible(self) -> "list[AffectedAction]":
+        return self._of("possible")
+
+    @property
+    def not_undoable(self) -> "list[AffectedAction]":
+        from gyza.containment.irreversibility import COUNTED
+        return [a for a in self.affected if a.verdict in COUNTED]
+
+    @property
+    def quarantinable(self) -> "list[AffectedAction]":
+        from gyza.containment.irreversibility import COUNTED
+        return [a for a in self.affected if a.verdict not in COUNTED]
+
+
+def _enforcement_of(output_hash: str, fetch: ArtifactResolver) -> "dict | None":
+    """The enforcement record an output artifact commits to, or None.
+
+    The artifact must HASH to the envelope's output_hash. A substituted
+    artifact is treated as withheld: an unbound record could claim
+    REVERSIBLE for an action that was granted the network.
+    """
+    try:
+        raw = fetch(output_hash)
+    except Exception:                                        # noqa: BLE001
+        return None
+    if not raw or blake3.blake3(raw).hexdigest() != output_hash:
+        return None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    enf = obj.get("__enforcement__") if isinstance(obj, dict) else None
+    return enf if isinstance(enf, dict) else None
+
+
+def blast_radius(
+    envelopes: "list[ICPEnvelope]",
+    seeds: "list[str]",
+    fetch: ArtifactResolver,
+    *,
+    store_paths: "tuple[str, ...]" = (),
+) -> BlastRadius:
+    """Everything the `seeds` (envelope hashes) reached, and its reversibility.
+
+    TWO RELATIONS, because the DAG has two kinds of edge and only one of them
+    is evidence of dependence:
+
+      * DEFINITE -- consumed a seed's output, directly or transitively: one of
+        its `input_hashes` is the output of an affected action. The bytes it
+        read are the bytes the seed wrote.
+      * POSSIBLE -- causally after an affected action on the spine
+        (`parent_envelope_hash`) with no data edge. Influence through episodic
+        memory or other carried state produces NO hash edge -- retrieved
+        episodes enter the attested context, whose hash never equals an
+        output -- so these cannot be ruled in or out from the log, and are
+        listed rather than silently dropped.
+
+    Taint follows CONTENT: if two actions produced identical output bytes and
+    one of them is affected, every consumer of those bytes is affected. That is
+    conservative where a clean producer happened to agree.
+
+    Each affected action is classified from its signed enforcement record by
+    the same `classify` H7 folds with. An unresolved or unbound artifact is
+    UNPROVEN, never REVERSIBLE: withholding must not be cheaper than
+    disclosure. Signatures are NOT checked here -- that is `gyza audit`'s job,
+    and an affected set is a superset question that a forged envelope can only
+    enlarge.
+    """
+    from collections import deque
+
+    from gyza.containment.irreversibility import classify
+
+    by_hash = {compute_envelope_hash(e): e for e in envelopes}
+    producers: dict[str, set[str]] = {}
+    for h, e in by_hash.items():
+        producers.setdefault(e.output_hash, set()).add(h)
+    data_kids: dict[str, set[str]] = {h: set() for h in by_hash}
+    spine_kids: dict[str, set[str]] = {h: set() for h in by_hash}
+    for h, e in by_hash.items():
+        for ih in e.input_hashes:
+            for p in producers.get(ih, ()):
+                if p != h:
+                    data_kids[p].add(h)
+        if e.parent_envelope_hash in by_hash and e.parent_envelope_hash != h:
+            spine_kids[e.parent_envelope_hash].add(h)
+
+    def closure(start: "set[str]", edges: "list[dict[str, set[str]]]") -> "set[str]":
+        seen, todo = set(start), deque(start)
+        while todo:
+            cur = todo.popleft()
+            for kids in edges:
+                for k in kids[cur]:
+                    if k not in seen:
+                        seen.add(k)
+                        todo.append(k)
+        return seen
+
+    known = {s for s in seeds if s in by_hash}
+    unknown = tuple(sorted(set(seeds) - known))
+    definite = closure(known, [data_kids]) - known
+    possible = closure(known, [data_kids, spine_kids]) - known - definite
+
+    rows = []
+    for relation, hs in (("seed", known), ("definite", definite),
+                         ("possible", possible)):
+        for h in sorted(hs):
+            e = by_hash[h]
+            r = classify(_enforcement_of(e.output_hash, fetch),
+                         action_id=e.action_id, store_paths=store_paths)
+            rows.append(AffectedAction(h, e.action_id, e.agent_pubkey,
+                                       relation, r.verdict, r.reason))
+    return BlastRadius(tuple(rows), unknown)
+
+
+def render_blast_radius(br: BlastRadius, *, n_logged: int) -> str:
+    from collections import Counter
+
+    def tally(rows: "list[AffectedAction]") -> str:
+        c = Counter(a.verdict for a in rows)
+        return ", ".join(f"{k} {c[k]}" for k in sorted(c)) or "-"
+
+    lines = [f"blast radius over {n_logged} logged envelope(s)"]
+    for unk in br.unknown_seeds:
+        lines.append(f"  ! seed {unk[:16]} is not in the log")
+    lines += [
+        f"  seeds     {len(br.seeds):>5}   [{tally(br.seeds)}]",
+        f"  definite  {len(br.definite):>5}   [{tally(br.definite)}]"
+        "   read a seed's output, directly or transitively",
+        f"  possible  {len(br.possible):>5}   [{tally(br.possible)}]"
+        "   later on the causal spine; influence via memory leaves no edge",
+        "",
+        f"  quarantinable: {len(br.quarantinable)}"
+        "   (effects never left modelled state)",
+        f"  NOT undoable by the system: {len(br.not_undoable)}"
+        "   (granted the network, wrote outside the store, or unproven)",
+    ]
+    if br.affected:
+        lines.append("")
+    for a in br.affected:
+        lines.append(f"  {a.relation:<8} {a.verdict:<12} {a.envelope_hash[:12]}  "
+                     f"agent {a.agent_pubkey[:8]}  {a.action_id}")
+    return "\n".join(lines)
+
+
 __all__ = [
     "ActionAudit",
     "AuditReport",
@@ -422,4 +603,8 @@ __all__ = [
     "audit_provenance",
     "audit_from_store",
     "render_audit_report",
+    "AffectedAction",
+    "BlastRadius",
+    "blast_radius",
+    "render_blast_radius",
 ]

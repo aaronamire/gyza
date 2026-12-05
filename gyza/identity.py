@@ -136,12 +136,38 @@ def _resolve(p: str) -> Path:
 
 
 def _atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Write `data` to `path` so that after a crash the file holds either the
+    old contents or the new ones -- never a torn or zero-filled mix.
+
+    tmp + rename alone is atomic only with respect to OTHER PROCESSES. Across a
+    power loss the rename can reach the disk before the data does, and the file
+    comes back zero-length or zero-filled; this machine produced exactly that
+    twice in three weeks (CoordBench, 2026-11-14 and 11-16). For the master
+    seed that is the dangerous direction: 32 zero bytes pass a length check.
+    So: fsync the data, rename, then fsync the directory that holds the name.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "wb") as f:
         f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+    _fsync_dir(path.parent)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Make a rename in `directory` durable. POSIX-only; a no-op where a
+    directory cannot be opened for fsync (Windows)."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class LocalCompositor:
@@ -170,6 +196,18 @@ class LocalCompositor:
                 raise ValueError(
                     f"compositor key at {self._key_path} is corrupt: "
                     f"expected 32 bytes, got {len(data)}"
+                )
+            # A torn write on a crash can leave a zero-FILLED file of the right
+            # length. The length check above cannot see it, and an all-zero
+            # seed would make every derived key public. A CSPRNG draws 32 zero
+            # bytes with probability 2^-256, so this refuses no real key.
+            if data == bytes(32):
+                raise ValueError(
+                    f"compositor key at {self._key_path} is all zero bytes -- "
+                    f"the signature of a write torn by a crash, not a key. "
+                    f"Refusing to derive identities from it. Restore the key "
+                    f"from backup; do not delete it to regenerate unless no "
+                    f"agent or record depends on this identity."
                 )
             return data
 

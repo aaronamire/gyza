@@ -89,7 +89,7 @@ DISPUTES_TOTAL: "Counter" = Counter(
 AGENT_COMPLETIONS_TOTAL: "Counter" = Counter(
     "gyza_agent_completions_total",
     "Work items processed by local agent runners",
-    ["outcome"],  # "success" | "failure" | "released"
+    ["outcome"],  # "success" | "failure" | "released" | "deferred"
 )
 
 GOSSIP_DELTAS_TOTAL: "Counter" = Counter(

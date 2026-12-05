@@ -221,3 +221,21 @@ def test_spawn_time_monotonic(compositor, tmp_path):
         times.append(m["spawn_time"])
         time.sleep(0.001)
     assert times == sorted(times)
+
+
+# A crash can leave a renamed-in file ZERO-FILLED at its full length. For the
+# master seed that passes the 32-byte length check, and an all-zero seed makes
+# every derived key computable by anyone. The loader must refuse it.
+def test_zero_filled_master_seed_is_refused(tmp_path):
+    key = tmp_path / "compositor.key"
+    key.write_bytes(bytes(32))
+    with pytest.raises(ValueError, match="all zero bytes"):
+        LocalCompositor(key_path=str(key))
+
+
+def test_a_real_seed_still_loads_and_round_trips(tmp_path):
+    key = tmp_path / "compositor.key"
+    first = LocalCompositor(key_path=str(key)).pubkey_hex
+    assert key.read_bytes() != bytes(32)
+    assert LocalCompositor(key_path=str(key)).pubkey_hex == first
+    assert not (tmp_path / "compositor.key.tmp").exists()

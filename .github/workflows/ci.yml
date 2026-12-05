@@ -50,8 +50,11 @@ jobs:
   python-fast:
     name: Python fast slice
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: go    # need the daemon binary built (some fast-slice tests use it indirectly via mocks)
+    timeout-minutes: 50
+    # No `needs: go`. Jobs run on separate VMs and share no files, so the
+    # dependency never delivered the daemon binary; all it did was SKIP this
+    # job whenever Go failed -- which hid that the Python slice had not run in
+    # CI since at least August 2026.
     steps:
       - uses: actions/checkout@v4
 
@@ -81,11 +84,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # THE MODEL CACHE ABOVE COULD NEVER FILL. The embedder is offline by
+      # default (gyza/embeddings.py, local_files_only) so a runner cannot phone
+      # huggingface.co unmeasured -- and nothing in this workflow ever opted in,
+      # so every embedding test failed or sat out its 90 s timeout. Download is
+      # an explicit act, done once here at setup; the tests below run offline.
+      - name: Fetch embedding model (explicit opt-in)
+        env:
+          GYZA_EMBEDDER_ALLOW_DOWNLOAD: '1'
+        run: |
+          python -c "from gyza.embeddings import default_embedder as d; e = d(); v = e.embed('warm'); print(type(e).__name__, v.shape); assert 'Stub' not in type(e).__name__, 'fell back to the stub embedder'"
+
+      # The sandbox suite needs a FUNCTIONAL bubblewrap. Ubuntu 24.04 runners
+      # ship without it and restrict unprivileged user namespaces via AppArmor.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --unshare-all true && echo "bwrap functional"
+
       - name: Run fast slice
         env:
           PYTHONUNBUFFERED: '1'
+        # -v so a run that is cancelled still names what failed; -q printed
+        # names only in the final summary, which a cancelled job never reaches.
         run: |
-          python -m pytest tests/ -q --tb=line --timeout=90 \
+          python -m pytest tests/ -v -rfE --tb=line --timeout=90 \
             -k "not netd_client and not phase2_integration and not phase2_hardening and not blackboard_gossip and not attestation_bridge and not verify_on_fetch"
 
   rust:
@@ -95,9 +119,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # PINNED. `@stable` floats: a newer clippy added a lint and turned CI red
+      # on 2026-08-29 with no code change, and it stayed red for three months.
+      # Bump this deliberately, in its own commit, and fix what the new lints
+      # find. Keep it at or above 1.88 (`slice::as_chunks`).
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.97.1
           components: rustfmt, clippy
 
       - name: Cache Cargo registry + git

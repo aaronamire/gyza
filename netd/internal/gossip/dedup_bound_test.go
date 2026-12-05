@@ -75,8 +75,20 @@ func TestActiveSenderKeepsItsHighWaterMarkAcrossSweeps(t *testing.T) {
 	if m.checkAndUpdateSeq(st, delta("active", 100)) {
 		t.Fatal("REPLAY ACCEPTED: an active sender's high-water mark was swept")
 	}
+	// 99 was never delivered, so it is NOT a replay: the seq is inside the
+	// app signature and only the sender can mint it. Until 2026-12-05 this
+	// test asserted 99 was REJECTED, which encoded the high-water-mark defect
+	// (a reordered legitimate delta discarded) as a security property. What
+	// the sweep must preserve is the window: 99 is accepted once, then its
+	// redelivery is rejected, and a seq below the window stays rejected.
+	if !m.checkAndUpdateSeq(st, delta("active", 99)) {
+		t.Fatal("a never-delivered seq inside the window must be accepted")
+	}
 	if m.checkAndUpdateSeq(st, delta("active", 99)) {
-		t.Fatal("REPLAY ACCEPTED: a lower seq from an active sender was swept")
+		t.Fatal("REPLAY ACCEPTED: the window was swept for an active sender")
+	}
+	if m.checkAndUpdateSeq(st, delta("active", 100-seqWindowBits)) {
+		t.Fatal("REPLAY ACCEPTED: a seq below the window was accepted")
 	}
 	if !m.checkAndUpdateSeq(st, delta("active", 101)) {
 		t.Fatal("a genuinely newer delta must still be accepted")
@@ -104,7 +116,7 @@ func TestEvictionReopensTheReplayWindowForThatSender(t *testing.T) {
 }
 
 // One counter serves every project. Interleaved publishes skip values on any
-// single topic, which the `seq <= last` dedup does not read, but the sequence
+// single topic, which the anti-replay window tolerates (gaps are never marked), but the sequence
 // each receiver observes is still strictly increasing.
 func TestGlobalCounterIsStrictlyIncreasingPerTopic(t *testing.T) {
 	m := &Manager{seqBase: 0}

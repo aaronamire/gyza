@@ -18,6 +18,7 @@ does brute-force cosine search; fine for the test scale, slow above
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -26,6 +27,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+
+LOG = logging.getLogger("gyza.memory")
 
 
 _EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
@@ -41,6 +44,9 @@ _model_lock = threading.Lock()
 class _EmbeddingsUnavailable(Exception):
     """sentence-transformers is not installed in this environment."""
 
+
+#: The row LanceDB needs to infer a schema at create time; deleted at once.
+_PLACEHOLDER_ID = "__placeholder__"
 
 def _embed(texts: list[str]) -> np.ndarray:
     """Embed via the unified embedder, WITHOUT losing honest degradation.
@@ -241,9 +247,21 @@ class _LanceBackend:
     def _connect(self) -> None:
         import lancedb
         self._db = lancedb.connect(str(self._lance_path))
-        names = self._db.list_tables() if hasattr(self._db, "list_tables") else self._db.table_names()
-        if self._table_name in names:
+        # OPEN, DON'T ASK. This used to test `name in db.list_tables()`, and
+        # list_tables() returns a ListTablesResponse (paged), not a list, so
+        # the test was ALWAYS false: an existing table was never opened here,
+        # and a restarted agent's memory read as EMPTY -- count 0, retrieval
+        # nothing -- until its first write tripped the create-or-open path.
+        # Its first task after every restart ran with no past experience.
+        # A missing table is the only expected failure; its exception type
+        # differs across lancedb versions, hence the broad except. A table
+        # that exists but is broken still fails loudly, at the first write.
+        try:
             self._table = self._db.open_table(self._table_name)
+        except Exception:                                    # noqa: BLE001
+            self._table = None
+            return
+        self._clear_placeholder(strict=False)
 
     def _ensure_table(self, sample: Episode) -> None:
         if self._table is not None:
@@ -252,12 +270,13 @@ class _LanceBackend:
         # data to infer the schema; the alternative is pyarrow schema
         # construction, which adds a heavy dep we don't otherwise need.
         placeholder = self._episode_to_row(sample)
-        placeholder["episode_id"] = "__placeholder__"
+        placeholder["episode_id"] = _PLACEHOLDER_ID
+        created = False
         try:
             self._table = self._db.create_table(
                 self._table_name, data=[placeholder]
             )
-            self._table.delete('episode_id = "__placeholder__"')
+            created = True
         except Exception:                                    # noqa: BLE001
             # CREATE-OR-OPEN, because "does it exist?" and "create it" are two
             # calls with a gap between them. `_connect` decides from a
@@ -278,6 +297,34 @@ class _LanceBackend:
             # agent's episodes, and re-raising would make a runner that has
             # memory from a previous run permanently unable to use it.
             self._table = self._db.open_table(self._table_name)
+        self._clear_placeholder(strict=created)
+
+    def _clear_placeholder(self, *, strict: bool) -> None:
+        """Remove the schema row. Called after CREATE and after every OPEN.
+
+        Until 2026-12-05 the delete sat inside `_ensure_table`'s try, so when it
+        failed the except -- written for "table already exists" -- swallowed it
+        and a fake episode stayed in memory: every count one too high, and
+        retrieval could return it. CI (lancedb 0.42) did exactly that; this
+        machine (0.30) did not. The literal is single-quoted because in SQL
+        double quotes name a column, not a string.
+
+        `strict` after CREATE: this process just made the table, so nothing
+        else explains a failure, and it raises. After OPEN it clears a row left
+        by a crash between create and delete; a failure there -- a commit
+        conflict with a sibling around a restart -- is LOGGED, not raised: an
+        agent with intact memory must not be unable to start over it.
+        """
+        where = f"episode_id = '{_PLACEHOLDER_ID}'"
+        if strict:
+            self._table.delete(where)
+            return
+        try:
+            self._table.delete(where)
+        except Exception:                                    # noqa: BLE001
+            LOG.warning("memory: could not clear a stale schema row from %s; "
+                        "episode counts may be one high", self._table_name,
+                        exc_info=True)
 
     @staticmethod
     def _episode_to_row(e: Episode) -> dict:

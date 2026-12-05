@@ -223,6 +223,49 @@ class ReviewQueue:
         }
 
 
+@dataclass(frozen=True)
+class Amortization:
+    """A, the binding term of N <= H*A/[(1-p)(1-c)]: actions per human decision.
+
+    research/planetary/ derived that A, not verification, binds scale -- and
+    nothing measured it. This does, as a fold over the two append-only logs
+    that already exist: signed envelopes, and this queue's REVIEW records.
+
+    * `decisions`  -- REVIEW records (RESUME or HALT). Each is a named human
+      act. Guard-configuration signings are grants of a different kind and are
+      not counted here.
+    * `covered`    -- actions at or before the latest decision: some human
+      decision came after them.
+    * `uncovered`  -- actions after the latest decision. Not "reviewed later":
+      nobody has decided anything since they ran.
+    * `actions_per_decision` -- covered / decisions; None with no decision,
+      never a number. With zero decisions A is undefined, not infinite, and an
+      infinite A would read as perfect amortization when it means no human was
+      involved at all.
+
+    LIMIT, stated: envelope times are the signer's own `timestamp_ns`. A
+    backdated envelope lands among the covered. Insertion order would not be
+    forgeable this way, but the envelope log does not record it per row.
+    """
+    actions: int
+    decisions: int
+    covered: int
+    uncovered: int
+    actions_per_decision: "float | None"
+
+
+def amortization(queue: "ReviewQueue",
+                 action_times_ns: "list[int]") -> Amortization:
+    decided = [r["at_ns"] for r in queue._rows("REVIEW")]
+    n = len(action_times_ns)
+    if not decided:
+        return Amortization(n, 0, 0, n, None)
+    last = max(decided)
+    covered = sum(1 for t in action_times_ns if t <= last)
+    return Amortization(n, len(decided), covered, n - covered,
+                        covered / len(decided))
+
+
 def check_cadence(queue: "ReviewQueue", cadence_actions, actions_since_origin: int,
                   harm_class: str = "H6_unsupervised_actions") -> Escalation | None:
     """Open an escalation if the review cadence has been reached.

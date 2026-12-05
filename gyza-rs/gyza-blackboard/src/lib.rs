@@ -119,12 +119,11 @@ fn embedding_from_blob(blob: &[u8]) -> Result<Vec<f32>, BlackboardError> {
             got: blob.len(),
         });
     }
-    let mut out = Vec::with_capacity(EMBEDDING_DIM);
-    for chunk in blob.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().expect("chunk_exact gives 4 bytes");
-        out.push(f32::from_le_bytes(arr));
-    }
-    Ok(out)
+    // `as_chunks` types each chunk as `[u8; 4]`, so there is no fallible
+    // slice-to-array conversion (and no `expect` in library code). The length
+    // check above guarantees the remainder is empty.
+    let (chunks, _rest) = blob.as_chunks::<4>();
+    Ok(chunks.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
 /// SQLite-backed blackboard.

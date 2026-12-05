@@ -276,3 +276,69 @@ def test_buffered_writes_flush_at_batch(mem):
     # 10th write triggers a flush
     mem.write(_ep("t9", v))
     assert mem.episode_count() == 10
+
+
+# --- the schema placeholder (CI, lancedb 0.42, 2026-12-05) ------------------
+# A fake "__placeholder__" episode survived in CI because its delete failed
+# inside a try whose except was written for "table already exists". Every
+# count was one high. These pin both halves of the fix without needing the
+# lancedb version that exposed it.
+
+def _lance_mem(tmp_path):
+    return EpisodicMemory(agent_id=AGENT_ID, db_path=str(tmp_path / "mem"))
+
+
+def _make_episode(i):
+    v = np.zeros(384, dtype=np.float32)
+    v[i % 384] = 1.0
+    return _ep(f"task {i}", v)
+
+
+def test_a_placeholder_left_by_a_crash_is_cleared_on_reopen(tmp_path):
+    from gyza.memory import _PLACEHOLDER_ID
+    m = _lance_mem(tmp_path)
+    m.write(_make_episode(0))
+    m.flush()
+    table = m._backend._table
+    row = table.search().limit(1).to_list()[0]
+    row = {k: v for k, v in row.items() if not k.startswith("_")}
+    row["episode_id"] = _PLACEHOLDER_ID          # simulate: create, then crash
+    table.add([row])
+    assert table.count_rows() == 2
+
+    again = _lance_mem(tmp_path)
+    assert again.episode_count() == 1, "the schema row was counted as an episode"
+
+
+def test_a_failed_delete_after_CREATE_raises_rather_than_being_swallowed(
+        tmp_path, monkeypatch):
+    import lancedb.table as lt
+    import pytest as _pytest
+
+    def boom(self, where):
+        raise RuntimeError("delete failed")
+    for name in dir(lt):
+        cls = getattr(lt, name)
+        if isinstance(cls, type) and hasattr(cls, "delete"):
+            monkeypatch.setattr(cls, "delete", boom, raising=False)
+    m = _lance_mem(tmp_path)
+    with _pytest.raises(RuntimeError, match="delete failed"):
+        m.write(_make_episode(0))
+        m.flush()
+
+
+def test_a_RESTARTED_agent_sees_its_past_episodes_before_writing(tmp_path):
+    """list_tables() returns a response object, so `name in list_tables()`
+    was always False: a reopened memory read as empty until its first write.
+    The first task after every restart ran with no past experience."""
+    m = _lance_mem(tmp_path)
+    for i in range(3):
+        m.write(_make_episode(i))
+    m.flush()
+
+    again = _lance_mem(tmp_path)                 # a restart: no write yet
+    assert again.episode_count() == 3
+    q = np.zeros(384, dtype=np.float32)
+    q[1] = 1.0
+    assert again._backend.search(q, k=1, success_only=True), (
+        "restarted memory retrieved nothing")

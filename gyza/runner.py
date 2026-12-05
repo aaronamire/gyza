@@ -110,6 +110,23 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (na * nb))
 
 
+#: Retry backoff for an item refused BEFORE its executor ran because something
+#: it needs is not here yet. Doubles per refusal, capped. Executor failures do
+#: not use this: retrying a poisoned item costs a real inference call each time.
+RETRY_BASE_S = 2.0
+RETRY_CAP_S = 300.0
+
+
+class InputsUnavailable(RuntimeError):
+    """An item cannot run YET: an input has not arrived, or is quarantined.
+
+    Raised before the executor runs, so nothing was spent and nothing was
+    signed. The claim is released and the item is retried with backoff,
+    because the usual cause -- gossip latency -- resolves itself. It is not
+    the agent's failure, so it writes no failure episode and does not move
+    specialization.
+    """
+
 class AgentRunner:
     def __init__(
         self,
@@ -256,6 +273,12 @@ class AgentRunner:
         # so we don't loop on the same poisoned item; another agent (or
         # this one after restart) can still pick them up.
         self._recently_failed: set[str] = set()
+        # Items refused because something they need is not here YET
+        # (InputsUnavailable, or an unverifiable lineage). id -> (refusals,
+        # monotonic time before which it is skipped). Unlike the set above
+        # these EXPIRE: a single-agent node must eventually retry an item
+        # whose input arrives late, or it would wait forever.
+        self._not_ready: dict[str, tuple[int, float]] = {}
 
         # Last envelope this agent signed; new envelopes parent-link to it.
         # Only the agent's own chain — cross-agent linkage is a future-phase
@@ -330,6 +353,10 @@ class AgentRunner:
             # the loop from re-claiming a deterministically-poisoned item.
             if self._recently_failed:
                 items = [w for w in items if w.id not in self._recently_failed]
+            if self._not_ready:
+                now = time.monotonic()
+                items = [w for w in items
+                         if self._not_ready.get(w.id, (0, 0.0))[1] <= now]
 
             if not items:
                 if self._stop.wait(self._poll_s):
@@ -351,8 +378,10 @@ class AgentRunner:
                 and not self._verify_lineage(best_item)
             ):
                 # Skip this item; another agent (with the missing
-                # envelopes, or with strict mode off) may still claim.
-                self._recently_failed.add(best_item.id)
+                # envelopes, or with strict mode off) may still claim. The
+                # missing envelopes usually arrive by gossip, so this one
+                # retries later too -- it used to skip until restart.
+                self._defer(best_item.id)
                 continue
 
             try:
@@ -375,7 +404,16 @@ class AgentRunner:
             try:
                 result = self._execute(best_item)
                 self._complete(best_item, result, success=True)
+                self._not_ready.pop(best_item.id, None)
                 _obs_completion("success")
+            except InputsUnavailable as e:
+                LOG.info("[runner] deferring %s: %s", best_item.id, e)
+                try:
+                    self._bb.release_claim(best_item.id)
+                except Exception:                            # noqa: BLE001
+                    pass
+                self._defer(best_item.id)
+                _obs_completion("deferred")
             except Exception as e:
                 # Executor failure: release the claim back to the
                 # blackboard so another agent can try, write an episode
@@ -391,6 +429,11 @@ class AgentRunner:
     # ------------------------------------------------------------------
     # Scoring / execution
     # ------------------------------------------------------------------
+
+    def _defer(self, item_id: str) -> None:
+        n, _ = self._not_ready.get(item_id, (0, 0.0))
+        delay = min(RETRY_CAP_S, RETRY_BASE_S * (2 ** n))
+        self._not_ready[item_id] = (n + 1, time.monotonic() + delay)
 
     def _verify_lineage(self, item: WorkItem) -> bool:
         """
@@ -643,11 +686,39 @@ class AgentRunner:
             merged += [h for h in resolved if h not in merged]
             item.input_hashes = merged
 
+        # A QUARANTINED INPUT IS REFUSED BEFORE ANYTHING RUNS. Raising here
+        # releases the claim and produces no envelope, so a withdrawn output
+        # stops propagating at the first consumer that would have read it --
+        # which is what makes `gyza blast --quarantine` an undo for actions
+        # whose effects never left modelled state. Called on every Blackboard
+        # directly: a stand-in without the method fails closed.
+        withdrawn = self._bb.quarantined_artifacts()
+        bad = [h for h in item.input_hashes if h in withdrawn]
+        if bad:
+            raise InputsUnavailable(
+                f"refusing to execute {item.id}: {len(bad)} input(s) are "
+                f"quarantined (first {bad[0][:12]})")
+
+        # EVERY DECLARED INPUT MUST RESOLVE. These hashes are signed into the
+        # envelope as what this action read; until 2026-12-05 one that did not
+        # resolve was silently skipped, so the signed record could name bytes
+        # the executor never saw. Refused before execution, and retried with
+        # backoff, because the usual cause is an artifact still in transit.
+        # The all-zero hash is the "read nothing" sentinel, not an input.
         out: list[Artifact] = []
+        missing: list[str] = []
         for h in item.input_hashes:
+            if h == "00" * 32:
+                continue
             a = self._bb.get_artifact(h)
-            if a is not None:
+            if a is None:
+                missing.append(h)
+            else:
                 out.append(a)
+        if missing:
+            raise InputsUnavailable(
+                f"refusing to execute {item.id}: {len(missing)} declared "
+                f"input(s) do not resolve (first {missing[0][:12]})")
         return out
 
     def _attest_context(self, prompt: str) -> "str | None":
@@ -737,9 +808,7 @@ class AgentRunner:
         # SCOPE, stated rather than implied: this attests what the RUNNER
         # assembled and handed to the executor. An executor that further
         # transforms the prompt -- `make_anthropic_executor` inlines artifact
-        # contents -- is not covered by this hash. Closing that requires the
-        # executor to report its final payload and is the next step, not this
-        # one.
+        # contents -- is covered separately, by `__sent_payload__` below.
         context_hash = self._attest_context(prompt)
         context = {"item": item, "inputs": inputs}
         raw = self._executor(prompt, context)
@@ -748,6 +817,16 @@ class AgentRunner:
             raise RuntimeError(
                 f"executor must return dict with 'text' key; got {type(raw).__name__}"
             )
+
+        # WHAT ACTUALLY LEFT. `context_hash` covers the prompt the RUNNER
+        # assembled; an executor may transform it before sending
+        # (make_anthropic_executor inlines up to 4000 bytes of every input
+        # artifact). An executor that reports `__sent_payload__` gets those
+        # exact bytes stored content-addressed and their hash appended to
+        # `input_hashes`, the same additive way as the context. Not folded into
+        # the artifact: the output must not carry a copy of every input.
+        sent = raw.get("__sent_payload__")
+        sent_hash = self._attest_context(sent) if isinstance(sent, str) else None
 
         # Bounds-proof soundness gate. A sandboxed executor's host-side
         # wrapper stamps a trustworthy ``__enforcement__`` record. If
@@ -935,6 +1014,7 @@ class AgentRunner:
         duration_ms = max(1, (time.monotonic_ns() - t0) // 1_000_000)
         return {
             "context_hash": context_hash,
+            "sent_hash": sent_hash,
             "output": raw.get("text", ""),
             "output_hash": output_hash,
             "duration_ms": int(duration_ms),
@@ -1041,6 +1121,9 @@ class AgentRunner:
         _ctx = result.get("context_hash")
         if _ctx and _ctx not in input_hashes:
             input_hashes.append(_ctx)
+        _sent = result.get("sent_hash")
+        if _sent and _sent not in input_hashes:
+            input_hashes.append(_sent)
         envelope = self._signer.sign_action(
             intent_id=item.lineage_root,
             action_id=item.id,
@@ -1275,12 +1358,17 @@ def make_anthropic_executor(
         # peer-send paths record only on success because a refused RPC never
         # left the host; an HTTPS request that errors mid-flight did.
         _n_bytes = len(full_prompt.encode("utf-8"))
+        # THE REQUEST IS BUILT ONCE AND SENT AS BUILT, so the bytes reported
+        # below are the arguments the SDK received, not a reconstruction.
+        request = {
+            "model": model,
+            "max_tokens": 2048,
+            "messages": [{"role": "user", "content": full_prompt}],
+        }
+        sent_payload = json.dumps(request, sort_keys=True,
+                                  separators=(",", ":"), allow_nan=False)
         try:
-            msg = client.messages.create(
-                model=model,
-                max_tokens=2048,
-                messages=[{"role": "user", "content": full_prompt}],
-            )
+            msg = client.messages.create(**request)
         finally:
             if egress_recorder is not None:
                 try:
@@ -1299,6 +1387,11 @@ def make_anthropic_executor(
             "tokens_out": int(getattr(usage, "output_tokens", 0)) if usage else 0,
             "model_identifier": model,
             "inference_backend": "anthropic",
+            # What left for the provider -- the runner attests it. SCOPE: the
+            # SDK's call arguments, not its HTTP framing or headers; and inside
+            # a sandbox this is the executor's own report, which only an
+            # egress proxy outside the sandbox could make independent.
+            "__sent_payload__": sent_payload,
         }
 
     return _executor
@@ -1306,6 +1399,7 @@ def make_anthropic_executor(
 
 __all__ = [
     "AgentRunner",
+    "InputsUnavailable",
     "make_mock_executor",
     "make_anthropic_executor",
 ]

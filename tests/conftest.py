@@ -10,7 +10,7 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "asyncio" in item.keywords:
             continue
-        if hasattr(item, "obj") and __import__("asyncio").iscoroutinefunction(item.obj):
+        if hasattr(item, "obj") and __import__("inspect").iscoroutinefunction(item.obj):
             item.add_marker(pytest.mark.asyncio)
 
 
