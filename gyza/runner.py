@@ -110,6 +110,23 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (na * nb))
 
 
+#: Retry backoff for an item refused BEFORE its executor ran because something
+#: it needs is not here yet. Doubles per refusal, capped. Executor failures do
+#: not use this: retrying a poisoned item costs a real inference call each time.
+RETRY_BASE_S = 2.0
+RETRY_CAP_S = 300.0
+
+
+class InputsUnavailable(RuntimeError):
+    """An item cannot run YET: an input has not arrived, or is quarantined.
+
+    Raised before the executor runs, so nothing was spent and nothing was
+    signed. The claim is released and the item is retried with backoff,
+    because the usual cause -- gossip latency -- resolves itself. It is not
+    the agent's failure, so it writes no failure episode and does not move
+    specialization.
+    """
+
 class AgentRunner:
     def __init__(
         self,
@@ -256,6 +273,12 @@ class AgentRunner:
         # so we don't loop on the same poisoned item; another agent (or
         # this one after restart) can still pick them up.
         self._recently_failed: set[str] = set()
+        # Items refused because something they need is not here YET
+        # (InputsUnavailable, or an unverifiable lineage). id -> (refusals,
+        # monotonic time before which it is skipped). Unlike the set above
+        # these EXPIRE: a single-agent node must eventually retry an item
+        # whose input arrives late, or it would wait forever.
+        self._not_ready: dict[str, tuple[int, float]] = {}
 
         # Last envelope this agent signed; new envelopes parent-link to it.
         # Only the agent's own chain — cross-agent linkage is a future-phase
@@ -330,6 +353,10 @@ class AgentRunner:
             # the loop from re-claiming a deterministically-poisoned item.
             if self._recently_failed:
                 items = [w for w in items if w.id not in self._recently_failed]
+            if self._not_ready:
+                now = time.monotonic()
+                items = [w for w in items
+                         if self._not_ready.get(w.id, (0, 0.0))[1] <= now]
 
             if not items:
                 if self._stop.wait(self._poll_s):
@@ -351,8 +378,10 @@ class AgentRunner:
                 and not self._verify_lineage(best_item)
             ):
                 # Skip this item; another agent (with the missing
-                # envelopes, or with strict mode off) may still claim.
-                self._recently_failed.add(best_item.id)
+                # envelopes, or with strict mode off) may still claim. The
+                # missing envelopes usually arrive by gossip, so this one
+                # retries later too -- it used to skip until restart.
+                self._defer(best_item.id)
                 continue
 
             try:
@@ -375,7 +404,16 @@ class AgentRunner:
             try:
                 result = self._execute(best_item)
                 self._complete(best_item, result, success=True)
+                self._not_ready.pop(best_item.id, None)
                 _obs_completion("success")
+            except InputsUnavailable as e:
+                LOG.info("[runner] deferring %s: %s", best_item.id, e)
+                try:
+                    self._bb.release_claim(best_item.id)
+                except Exception:                            # noqa: BLE001
+                    pass
+                self._defer(best_item.id)
+                _obs_completion("deferred")
             except Exception as e:
                 # Executor failure: release the claim back to the
                 # blackboard so another agent can try, write an episode
@@ -391,6 +429,11 @@ class AgentRunner:
     # ------------------------------------------------------------------
     # Scoring / execution
     # ------------------------------------------------------------------
+
+    def _defer(self, item_id: str) -> None:
+        n, _ = self._not_ready.get(item_id, (0, 0.0))
+        delay = min(RETRY_CAP_S, RETRY_BASE_S * (2 ** n))
+        self._not_ready[item_id] = (n + 1, time.monotonic() + delay)
 
     def _verify_lineage(self, item: WorkItem) -> bool:
         """
@@ -652,15 +695,30 @@ class AgentRunner:
         withdrawn = self._bb.quarantined_artifacts()
         bad = [h for h in item.input_hashes if h in withdrawn]
         if bad:
-            raise RuntimeError(
+            raise InputsUnavailable(
                 f"refusing to execute {item.id}: {len(bad)} input(s) are "
                 f"quarantined (first {bad[0][:12]})")
 
+        # EVERY DECLARED INPUT MUST RESOLVE. These hashes are signed into the
+        # envelope as what this action read; until 2026-12-05 one that did not
+        # resolve was silently skipped, so the signed record could name bytes
+        # the executor never saw. Refused before execution, and retried with
+        # backoff, because the usual cause is an artifact still in transit.
+        # The all-zero hash is the "read nothing" sentinel, not an input.
         out: list[Artifact] = []
+        missing: list[str] = []
         for h in item.input_hashes:
+            if h == "00" * 32:
+                continue
             a = self._bb.get_artifact(h)
-            if a is not None:
+            if a is None:
+                missing.append(h)
+            else:
                 out.append(a)
+        if missing:
+            raise InputsUnavailable(
+                f"refusing to execute {item.id}: {len(missing)} declared "
+                f"input(s) do not resolve (first {missing[0][:12]})")
         return out
 
     def _attest_context(self, prompt: str) -> "str | None":
@@ -1341,6 +1399,7 @@ def make_anthropic_executor(
 
 __all__ = [
     "AgentRunner",
+    "InputsUnavailable",
     "make_mock_executor",
     "make_anthropic_executor",
 ]
