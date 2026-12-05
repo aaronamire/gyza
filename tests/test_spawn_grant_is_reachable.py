@@ -113,10 +113,14 @@ def test_an_UNGRANTED_agent_is_refused_by_the_runner(tmp_path):
 
 def test_gyza_serve_exposes_the_grant_as_an_explicit_flag():
     """A capability reachable only by editing code is not reachable."""
+    import pathlib
     import subprocess
     import sys
 
     out = subprocess.run(
         [sys.executable, "-m", "gyza.cli", "serve", "--help"],
-        capture_output=True, text=True, cwd="/home/xan/dev/gyza").stdout
+        capture_output=True, text=True,
+        # The repo root, not one machine's path: a hardcoded home directory
+        # made this pass only on the laptop that wrote it (CI, 2026-12-05).
+        cwd=str(pathlib.Path(__file__).resolve().parent.parent)).stdout
     assert "--spawn-children" in out
