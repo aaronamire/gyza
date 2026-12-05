@@ -1064,12 +1064,15 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
     from gyza.blackboard import Blackboard
     from gyza.evidence import (
+        attach_closure,
         bundle_hash,
         bundle_to_bytes,
         create_bundle,
         render_verify_verdict_line,
         verify_bundle,
+        verify_closure,
     )
+    from gyza.identity import LocalCompositor
     from gyza.network.artifact_store import ArtifactStore
 
     cfg = load_config()
@@ -1103,6 +1106,19 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         envelopes, resolve_artifact=store.get, resolve_manifest=_manifest,
         intent_id=args.intent_id,
     )
+    # SIGN THE COMPLETENESS CLAIM. Until 2026-12-05 attach_closure had zero
+    # production callers, so every bundle this command wrote reported
+    # "Completeness: NOT ASSERTED" while `gyza verify` checked for a closure
+    # nothing produced -- the checker existed and the quantity was supplied by
+    # nothing. The node's compositor key asserts completeness: it is the
+    # operator's identity, and two different closures it signs for one intent
+    # are proof of equivocation. Never CREATE a key here: LocalCompositor
+    # generates one if the file is missing, and an export must not mint an
+    # identity as a side effect.
+    key_path = Path(rp["compositor_key_path"])
+    if key_path.exists():
+        comp = LocalCompositor(key_path=str(key_path))
+        attach_closure(bundle, signer_pubkey_hex=comp.pubkey_hex, sign=comp.sign)
     report = verify_bundle(bundle)
 
     out = Path(args.output or f"gyza-evidence-{args.intent_id[:12]}.json")
@@ -1110,6 +1126,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     print(f"wrote {out}  ({len(envelopes)} envelopes)")
     print(f"bundle hash: {bundle_hash(bundle)}")
     print(render_verify_verdict_line(report))
+    print(verify_closure(bundle).line)
     if not report.valid:
         print("note: bundle written anyway — exporting evidence of a "
               "violation is a legitimate act.")
