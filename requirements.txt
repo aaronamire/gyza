@@ -23,3 +23,18 @@ grpcio-tools
 protobuf
 prometheus_client
 structlog
+
+# HTTP artifact server/client (gyza/network/artifact_{server,client}.py).
+# Optional at runtime -- nothing in gyza/ imports them at package load -- but
+# their tests run in CI, so CI must install them.
+httpx
+fastapi
+uvicorn
+
+# Test tooling. Both workflows pass `--timeout`, which is a pytest-timeout
+# flag: without it pytest exits 4 at argument parsing and NO test runs. That is
+# how integration.yml failed 182 of 182 scheduled runs without running a test.
+# tests/test_requirements_declared.py now fails if this list drifts again.
+pytest
+pytest-timeout
+hypothesis

@@ -51,7 +51,10 @@ jobs:
     name: Python fast slice
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: go    # need the daemon binary built (some fast-slice tests use it indirectly via mocks)
+    # No `needs: go`. Jobs run on separate VMs and share no files, so the
+    # dependency never delivered the daemon binary; all it did was SKIP this
+    # job whenever Go failed -- which hid that the Python slice had not run in
+    # CI since at least August 2026.
     steps:
       - uses: actions/checkout@v4
 
@@ -95,9 +98,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # PINNED. `@stable` floats: a newer clippy added a lint and turned CI red
+      # on 2026-08-29 with no code change, and it stayed red for three months.
+      # Bump this deliberately, in its own commit, and fix what the new lints
+      # find. Keep it at or above 1.88 (`slice::as_chunks`).
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.97.1
           components: rustfmt, clippy
 
       - name: Cache Cargo registry + git
