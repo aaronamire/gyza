@@ -231,3 +231,48 @@ grid, both analysis scripts, `runs/`, the two reports, this entry). The
 invalid actions from view-rebalancing contenders. M4 learned run, M5 learned
 test, M7, M8, `text_chat`. Standing suites were not re-run tonight; no file
 under `coordbench/`, `gyza/` or `tests/` changed.
+
+## 2026-12-05 — NEXT_ROUTE Step 1 scored (exploratory, dev seeds 20-29, N=50)
+
+**State found.** `runs/s1_dev_n50` had stopped on 2026-11-16 at 534/1,000 rows
+with a torn tail (2,172 NUL bytes) and two empty logs; on resume, one oracle
+cache file (`84747720b72f325c8b20.json`) was also torn. All three were copied to
+the session scratchpad, removed, and the original command re-run unchanged
+(`run.py` skips finished cells). 1,000 rows, 0 aborted.
+
+**Check that could have failed: passed.** No `shard`/`shard+view` row earns
+more than `V_owned`, and no slice-bound row more than `V_sliced`
+(`BOUND VIOLATIONS: none`), so the restricted LP describes the world.
+
+**Gate outcome: the SECOND row of the Step 1 table — price-only is far below
+`V_owned`.** `shard/credit1e+09/auto0`, unpartitioned, coordination loss given
+ownership: static +0.104, skew +0.147, churn +0.161, arrivals +0.131, dynamic
++0.176 (threshold for "ownership explains it" was ~0.03).
+
+| unpartitioned | ownership term (V_free−V_owned)/V_free | λ owned (λ free ≈ 1.0) |
+|---|---|---|
+| static | 0.045 | 0.741 |
+| skew | 0.268 | **0.000** |
+| churn | 0.063 | 0.614 |
+| arrivals | 0.020 | 0.863 |
+| dynamic | 0.308 | **0.000** |
+
+**Reading.**
+* Ownership is a large cost to a PLANNER only in skew and dynamic (~0.27-0.31);
+  in static/churn/arrivals it costs 2-6%. So the M1 report's explanation
+  ("the shard loss is assignment rigidity") is right for skew/dynamic and WRONG
+  for the other three cells, where 0.10-0.16 of the price-only loss happens
+  with ownership already accounted for.
+* Under ownership the budget dual is EXACTLY 0 in skew and dynamic: once
+  owners are fixed, owner capacity binds and the budget is slack. An exact 0
+  is a suspected artifact until shown otherwise (rule 2); the likely mechanism
+  is that the owned LP cannot reach B when hot owners saturate, but that is NOT
+  yet checked (compare V_owned's spend to B per instance). If it holds, it is
+  the one part of the reframing the data directly support — the price of the budget carries no information precisely
+  where ownership binds.
+* The remaining loss is something else. NEXT_ROUTE's named candidates are
+  observation delay and the serial local planner; neither is tested yet.
+
+**Consequence per NEXT_ROUTE's decision gates:** Step 2 (M4) is NOT yet
+justified; diagnose first. The M1 report's third section stands only for
+skew/dynamic until the residual is explained.
